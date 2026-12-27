@@ -23,6 +23,14 @@ export type PomodoroTimerSchedulerState = {
   readonly isPaused: boolean;
 };
 
+type ActivePhase = Exclude<PomodoroTimerPhase, "idle">;
+type SchedulerState =
+  | { status: "idle" }
+  | ({ phase: ActivePhase; cycleCount: number } & (
+      | { status: "running"; endTimeSeconds: number; remainingSeconds: number }
+      | { status: "paused"; remainingSeconds: number }
+    ));
+
 type PomodoroTimerSchedulerClock = {
   prepare: () => Promise<number>;
   getCurrentTimeSeconds: () => number | null;
@@ -50,14 +58,7 @@ export class PomodoroTimerScheduler {
     durationSeconds: number,
   ) => void;
 
-  private state: PomodoroTimerSchedulerState = {
-    remainingSeconds: WORK_DURATION_SECONDS,
-    cycleCount: 0,
-    phase: POMODORO_TIMER_STATUS.IDLE,
-    isPaused: false,
-  };
-  private endTimeSeconds: number | null = null;
-  private pausedRemainingDurationSeconds = 0;
+  private state: SchedulerState = { status: "idle" };
 
   constructor(options: PomodoroTimerSchedulerOptions) {
     this.clock = options.clock;
@@ -66,12 +67,26 @@ export class PomodoroTimerScheduler {
     this.onPhaseStarted = options.onPhaseStarted;
   }
 
-  public getState() {
-    return this.state;
+  public getState(): PomodoroTimerSchedulerState {
+    const state = this.state;
+    if (state.status === "idle") {
+      return {
+        phase: "idle",
+        cycleCount: 0,
+        remainingSeconds: WORK_DURATION_SECONDS,
+        isPaused: false,
+      };
+    }
+    return {
+      phase: state.phase,
+      cycleCount: state.cycleCount,
+      remainingSeconds: Math.ceil(state.remainingSeconds),
+      isPaused: state.status === "paused",
+    };
   }
 
   public async start() {
-    if (this.state.phase !== POMODORO_TIMER_STATUS.IDLE || this.isPreparingClock) {
+    if (this.state.status !== "idle" || this.isPreparingClock) {
       return false;
     }
 
@@ -81,17 +96,11 @@ export class PomodoroTimerScheduler {
     try {
       const currentTimeSeconds = await this.clock.prepare();
 
-      if (requestId !== this.prepareRequestId || this.state.phase !== POMODORO_TIMER_STATUS.IDLE) {
+      if (requestId !== this.prepareRequestId || this.state.status !== "idle") {
         return false;
       }
 
-      this.state = {
-        remainingSeconds: WORK_DURATION_SECONDS,
-        cycleCount: 0,
-        phase: POMODORO_TIMER_STATUS.WORK,
-        isPaused: false,
-      };
-      this.startPhase(currentTimeSeconds, WORK_DURATION_SECONDS);
+      this.startPhase("work", 0, currentTimeSeconds, WORK_DURATION_SECONDS);
       this.notifyStateChanged();
       return true;
     } finally {
@@ -102,23 +111,21 @@ export class PomodoroTimerScheduler {
   }
 
   public pause() {
-    if (this.state.phase === POMODORO_TIMER_STATUS.IDLE || this.state.isPaused) {
-      return;
-    }
-
+    if (this.state.status !== "running") return;
     this.stopTicker();
-    this.pausedRemainingDurationSeconds = this.resolveRemainingDurationSeconds();
-    this.endTimeSeconds = null;
+    const { phase, cycleCount, endTimeSeconds, remainingSeconds } = this.state;
+    const now = this.clock.getCurrentTimeSeconds();
     this.state = {
-      ...this.state,
-      remainingSeconds: Math.ceil(this.pausedRemainingDurationSeconds),
-      isPaused: true,
+      status: "paused",
+      phase,
+      cycleCount,
+      remainingSeconds: now === null ? remainingSeconds : Math.max(0, endTimeSeconds - now),
     };
     this.notifyStateChanged();
   }
 
   public async resume() {
-    if (!this.state.isPaused || this.isPreparingClock) {
+    if (this.state.status !== "paused" || this.isPreparingClock) {
       return false;
     }
 
@@ -128,15 +135,12 @@ export class PomodoroTimerScheduler {
     try {
       const currentTimeSeconds = await this.clock.prepare();
 
-      if (requestId !== this.prepareRequestId || !this.state.isPaused) {
+      if (requestId !== this.prepareRequestId || this.state.status !== "paused") {
         return false;
       }
 
-      this.state = {
-        ...this.state,
-        isPaused: false,
-      };
-      this.startPhase(currentTimeSeconds, this.pausedRemainingDurationSeconds);
+      const { phase, cycleCount, remainingSeconds } = this.state;
+      this.startPhase(phase, cycleCount, currentTimeSeconds, remainingSeconds);
       this.notifyStateChanged();
       return true;
     } finally {
@@ -155,13 +159,7 @@ export class PomodoroTimerScheduler {
     this.prepareRequestId += 1;
     this.isPreparingClock = false;
     this.stopTicker();
-    this.endTimeSeconds = null;
-    this.state = {
-      remainingSeconds: WORK_DURATION_SECONDS,
-      cycleCount: 0,
-      phase: POMODORO_TIMER_STATUS.IDLE,
-      isPaused: false,
-    };
+    this.state = { status: "idle" };
   }
 
   public dispose() {
@@ -169,13 +167,7 @@ export class PomodoroTimerScheduler {
   }
 
   private readonly tick = () => {
-    if (this.state.phase === POMODORO_TIMER_STATUS.IDLE || this.state.isPaused) {
-      return;
-    }
-
-    if (!this.endTimeSeconds) {
-      return;
-    }
+    if (this.state.status !== "running") return;
 
     const currentTimeSeconds = this.clock.getCurrentTimeSeconds();
     if (currentTimeSeconds === null) {
@@ -185,64 +177,39 @@ export class PomodoroTimerScheduler {
       return;
     }
 
-    const remainingMilliseconds =
-      (this.endTimeSeconds - currentTimeSeconds) * MILLISECONDS_PER_SECOND;
-    const remainingSeconds = Math.max(
-      0,
-      Math.ceil(remainingMilliseconds / MILLISECONDS_PER_SECOND),
-    );
-
-    if (remainingMilliseconds > 0) {
-      const previousState = this.state;
-      this.state = {
-        ...this.state,
-        remainingSeconds,
-      };
-      this.notifyStateChanged(previousState);
-      return;
+    const { endTimeSeconds, cycleCount, phase } = this.state;
+    const remainingSeconds = Math.ceil(endTimeSeconds - currentTimeSeconds);
+    if (remainingSeconds > 0) {
+      if (remainingSeconds === this.state.remainingSeconds) return;
+      this.state = { ...this.state, remainingSeconds };
+    } else if (phase === "work") {
+      const nextCycle = cycleCount + 1;
+      const longBreak = nextCycle % MAX_CYCLE_COUNT === 0;
+      this.startPhase(
+        longBreak ? "longBreak" : "shortBreak",
+        nextCycle,
+        endTimeSeconds,
+        longBreak ? LONG_BREAK_DURATION_SECONDS : SHORT_BREAK_DURATION_SECONDS,
+      );
+    } else {
+      this.startPhase("work", cycleCount, endTimeSeconds, WORK_DURATION_SECONDS);
     }
-
-    const transitionTimeSeconds = this.endTimeSeconds;
-
-    if (this.state.phase === POMODORO_TIMER_STATUS.WORK) {
-      this.advanceToBreakState(transitionTimeSeconds);
-      this.notifyStateChanged();
-      return;
-    }
-
-    this.advanceToWorkState(transitionTimeSeconds);
     this.notifyStateChanged();
   };
 
-  private advanceToBreakState(phaseStartTimeSeconds: number) {
-    const nextCycleCount = this.state.cycleCount + 1;
-    const nextBreakPhase = resolveBreakPhase(nextCycleCount);
-    const nextRemainingSeconds =
-      nextBreakPhase === POMODORO_TIMER_STATUS.LONG_BREAK
-        ? LONG_BREAK_DURATION_SECONDS
-        : SHORT_BREAK_DURATION_SECONDS;
-
+  private startPhase(
+    phase: ActivePhase,
+    cycleCount: number,
+    phaseStartTimeSeconds: number,
+    durationSeconds: number,
+  ) {
     this.state = {
-      remainingSeconds: nextRemainingSeconds,
-      cycleCount: nextCycleCount,
-      phase: nextBreakPhase,
-      isPaused: false,
+      status: "running",
+      phase,
+      cycleCount,
+      endTimeSeconds: phaseStartTimeSeconds + durationSeconds,
+      remainingSeconds: Math.ceil(durationSeconds),
     };
-    this.startPhase(phaseStartTimeSeconds, nextRemainingSeconds);
-  }
-
-  private advanceToWorkState(phaseStartTimeSeconds: number) {
-    this.state = {
-      ...this.state,
-      remainingSeconds: WORK_DURATION_SECONDS,
-      phase: POMODORO_TIMER_STATUS.WORK,
-      isPaused: false,
-    };
-    this.startPhase(phaseStartTimeSeconds, WORK_DURATION_SECONDS);
-  }
-
-  private startPhase(phaseStartTimeSeconds: number, durationSeconds: number) {
-    this.endTimeSeconds = phaseStartTimeSeconds + durationSeconds;
     this.onPhaseStarted?.(phaseStartTimeSeconds, durationSeconds);
     this.startTicker();
   }
@@ -264,42 +231,7 @@ export class PomodoroTimerScheduler {
     this.tickerIntervalId = null;
   }
 
-  private notifyStateChanged(previousState?: PomodoroTimerSchedulerState) {
-    if (previousState && areSchedulerStatesEqual(previousState, this.state)) {
-      return;
-    }
-
-    this.onStateChanged?.(this.state);
-  }
-
-  private resolveRemainingDurationSeconds() {
-    if (!this.endTimeSeconds) {
-      return this.state.remainingSeconds;
-    }
-
-    const currentTimeSeconds = this.clock.getCurrentTimeSeconds();
-    if (currentTimeSeconds === null) {
-      return this.state.remainingSeconds;
-    }
-
-    return Math.max(0, this.endTimeSeconds - currentTimeSeconds);
+  private notifyStateChanged() {
+    this.onStateChanged?.(this.getState());
   }
 }
-
-const resolveBreakPhase = (cycleCount: number): PomodoroTimerPhase => {
-  return cycleCount % MAX_CYCLE_COUNT === 0
-    ? POMODORO_TIMER_STATUS.LONG_BREAK
-    : POMODORO_TIMER_STATUS.SHORT_BREAK;
-};
-
-const areSchedulerStatesEqual = (
-  left: PomodoroTimerSchedulerState,
-  right: PomodoroTimerSchedulerState,
-) => {
-  return (
-    left.remainingSeconds === right.remainingSeconds &&
-    left.cycleCount === right.cycleCount &&
-    left.phase === right.phase &&
-    left.isPaused === right.isPaused
-  );
-};
