@@ -17,11 +17,7 @@ export default defineConfig({
     options: { typeAware: true, typeCheck: true },
     jsPlugins: [{ name: "vite-plus", specifier: "vite-plus/oxlint-plugin" }],
   },
-  plugins: lazyPlugins(() => [
-    react(),
-    tailwindcss(),
-    ...(process.env.VITEST ? [] : [cloudflare()]),
-  ]),
+  plugins: lazyPlugins(() => [react(), tailwindcss(), cloudflare()]),
   server: { watch: { usePolling: true } },
   staged: { "*": "vp check --fix" },
   test: { coverage: { enabled: true, include: ["src/**/*.{ts,tsx}"] } },
